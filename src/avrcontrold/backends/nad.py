@@ -147,7 +147,8 @@ class NADBackend(Backend):
                  sources: list[str] | None = None,
                  factory: Callable[[str], NadClient] | None = None,
                  reconnect_interval: float = 5.0,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 silent_probe_after: int = 3):
         if max_db <= min_db:
             raise ValueError("max_db must be greater than min_db")
         self._device = device
@@ -155,6 +156,9 @@ class NADBackend(Backend):
         self._factory = factory or _open_nad      # device path -> client
         self._reconnect = Reconnect(reconnect_interval, clock)
         self._in_connect = False
+        # Empty replies in a row before we probe the link (see _note_silence).
+        self._silent_probe_after = max(1, int(silent_probe_after))
+        self._silent = 0
         self._min_db = float(min_db)
         self._max_db = float(max_db)
         self._sources = list(sources or [])       # manual override (names)
@@ -486,11 +490,45 @@ class NADBackend(Backend):
             return None
         try:
             reply = rx.transport.communicate(command)
-            self._connected = True
-            return reply
         except Exception as exc:
             log.log(self._reconnect.failed(),
                     "NAD: raw '%s' failed: %s (will reopen %s)",
                     command, exc, self._device)
             self._connected = False
             return None
+        self._connected = True
+        if reply is None or not str(reply).strip():
+            self._note_silence(rx, command)
+        else:
+            self._silent = 0
+        return reply
+
+    def _note_silence(self, rx: NadClient, command: str) -> None:
+        """A reply that never came (read timeout, no exception).
+
+        One is normal: a variable this model does not have. Several in a row
+        mean the link is dead although the port is open -- a PL2303 whose read
+        side stopped (kernel: "urb stopped: -32") accepts writes and returns
+        nothing forever, and only a close+reopen revives it (2026-12-01: every
+        query burnt its 2 s timeout under the daemon lock for 16 h). Probe
+        Main.Power before deciding so a run of unsupported variables in a
+        state sweep does not count; a dead link fails the probe too.
+        """
+        if self._in_connect:                 # connect() judges its own query
+            return
+        self._silent += 1
+        if self._silent < self._silent_probe_after:
+            return
+        self._silent = 0
+        try:
+            alive = self._parse(rx.transport.communicate("Main.Power?")) is not None
+        except Exception:
+            alive = False
+        if alive:
+            return
+        log.log(self._reconnect.failed(),
+                "NAD: no reply to %d queries in a row (last '%s') nor to a "
+                "Main.Power probe; reopening %s",
+                self._silent_probe_after, command, self._device)
+        self._connected = False
+        self._drop_rx()

@@ -34,6 +34,8 @@ class _FakeTransport:
         self.nad._maybe_raise()
         self.sent.append(cmd)
         self.ser.buf = b""          # like SerialPortTransport.reset_input_buffer
+        if self.nad.silent:         # read side dead: writes "work", nothing comes back
+            return ""
         if self.mismatch_once:
             r, self.mismatch_once = self.mismatch_once, None
             return r
@@ -67,6 +69,7 @@ class FakeNad:
         self.mute = mute
         self.source = source
         self.raise_next = False
+        self.silent = False
         self.vars = {"Main.Bass": "-2", "Main.Treble": "0", "Main.Model": "T757",
                      "Zone2.Power": "Off", "Zone2.Volume": "-20", "Main.Sleep": "0",
                      "Main.ListeningMode": "None", "Main.ToneDefeat": "Off",
@@ -277,6 +280,52 @@ def test_silent_port_counts_as_a_failure():
     clock.t = 5.0
     assert be.get_power() is None
     assert opened == [0.0, 5.0]
+
+
+def test_silent_link_is_reopened_after_consecutive_empty_replies():
+    """PL2303 read URB stopped (2026-12-01): the port stays open, writes
+    succeed, every reply is empty and nothing raises. After three empties in
+    a row and a failed Main.Power probe the backend must drop the client and
+    reopen the configured path after the interval."""
+    clock = Clock()
+    old, new = FakeNad(db=-40.0), FakeNad(db=-30.0)
+    opened = []
+    def factory(dev):
+        opened.append(dev)
+        return new
+    be = NADBackend("/dev/serial/by-id/x", receiver=old, factory=factory,
+                    reconnect_interval=5.0, clock=clock)
+    assert be.get_volume() == 50
+    old.silent = True
+    assert be.get_volume() is None
+    assert be.get_power() is None
+    assert be.is_connected()                    # two empties: still trusted
+    assert be.get_mute() is None                # third: probe fails -> dropped
+    assert not be.is_connected()
+    assert old.transport.sent[-1] == "Main.Power?"
+    assert opened == []                         # rate-limited like EIO
+    assert be.get_power() is None               # no traffic within the interval
+    clock.t = 5.0
+    assert be.get_volume() == 62                # reopened, new client answers
+    assert be.is_connected()
+    assert opened == ["/dev/serial/by-id/x"]
+
+
+def test_unsupported_variables_do_not_drop_a_live_link():
+    """A run of variables this model lacks answers empty too; the probe tells
+    them apart and the link stays up (no reopen, no outage logged)."""
+    rx, be = make()
+    for var in ("Tuner.FM.RDSName", "Tuner.FM.RDSText", "Tuner.AM.Frequency"):
+        assert be.raw(var + "?") == ""
+    assert be.is_connected()
+    assert rx.transport.sent[-1] == "Main.Power?"     # probed once, answered
+    assert rx.transport.sent.count("Main.Power?") == 1
+    assert be.get_volume() == 50
+    # The counter restarted: three more empties probe again, still fine.
+    for var in ("Tuner.Preset", "Tuner.FM.Mute", "Tuner.Band"):
+        be.raw(var + "?")
+    assert rx.transport.sent.count("Main.Power?") == 2
+    assert be.is_connected()
 
 
 def test_close_releases_the_client():
