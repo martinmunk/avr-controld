@@ -1,3 +1,11 @@
+martinmunk-avr-controld (0.5.6) stable; urgency=medium
+
+  * release.yml: bash job control, and re-publish an existing tag via workflow_dispatch
+  * NAD: reopen the serial port when the receiver goes silent
+  * MQTT: do not hold the backend lock across a whole command or announce
+
+ -- Martin Munk Hansen <hansen@martinmunk.com>  Tue, 01 Dec 2026 17:28:26 +0000
+
 martinmunk-avr-controld (0.5.5) stable; urgency=medium
 
   * requirements: take opalum-receiver 0.1.1 from public PyPI, drop the LAN index
