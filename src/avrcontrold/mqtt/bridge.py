@@ -126,6 +126,13 @@ class MqttBridge:
 
     # ---- commands in ----------------------------------------------------
     def handle_message(self, topic: str, payload: str) -> None:
+        """Apply one command from MQTT, then reflect the state.
+
+        Runs on the MQTT network thread. The backend lock is taken only around
+        the write; publish_state locks per read. Holding the lock across the
+        whole handler blocked that thread for minutes on a dead serial link,
+        so the broker dropped us for missed keepalives every ~150 s
+        (2026-12-01)."""
         if self.on_demand and topic.startswith(self._demand_prefix):
             name = topic[len(self._demand_prefix):]
             active = payload.strip().upper() in ("ON", "1", "TRUE")
@@ -142,7 +149,8 @@ class MqttBridge:
                 log.warning("bad extra command on %s: %s", topic, exc)
                 return
             log.info("mqtt command: %s = %s", ent.key, value)
-            self.backend.set_extra(ent.key, value)
+            with self._lock:
+                self.backend.set_extra(ent.key, value)
             self._dirty.add(ent.key)
         else:
             try:
@@ -151,7 +159,8 @@ class MqttBridge:
                 log.warning("bad command on %s: %s", topic, exc)
                 return
             log.info("mqtt command: %s = %s", ent.key, value)
-            self._apply(ent.key, value)
+            with self._lock:
+                self._apply(ent.key, value)
         # Reflect the resulting state promptly.
         self.publish_state()
 

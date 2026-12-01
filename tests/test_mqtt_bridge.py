@@ -61,6 +61,30 @@ def test_command_sets_backend_and_reflects_state():
     assert cl.last("avrcontrold/nad_serial__dev_ttyUSB0/volume/state") == "55"
 
 
+def test_command_holds_the_lock_only_around_the_backend_write():
+    """handle_message and announce run on the MQTT network thread. With a
+    plain (non-reentrant) lock they must still complete: publish_state locks
+    per read, so holding the lock across the whole handler would deadlock
+    here -- and live it stalled keepalives for minutes on a silent receiver
+    (2026-12-01)."""
+    import threading
+    be = FakeBackend(volume=40)
+    cl = FakeClient()
+    br = MqttBridge(DEV, be, cl, ceiling=100, lock=threading.Lock())
+    done = threading.Event()
+
+    def run():
+        br.announce()
+        br.handle_message("avrcontrold/nad_serial__dev_ttyUSB0/volume/set", "55")
+        done.set()
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    assert done.wait(5), "bridge held the lock across publish_state"
+    assert be.get_volume() == 55
+    assert cl.last("avrcontrold/nad_serial__dev_ttyUSB0/volume/state") == "55"
+
+
 def test_volume_command_is_clamped_to_ceiling():
     be, cl, br = make(ceiling=40, volume=30)
     br.announce()

@@ -301,8 +301,12 @@ def main(argv: list[str] | None = None) -> int:
                             discovery_prefix=cfg.get("discovery_prefix", "homeassistant"),
                             on_demand=(feed_demand if policy is not None else None),
                             lock=lock)
-        transport.on_connect = lambda: _locked(lock, bridge.announce)
-        transport.on_message = lambda t, p: _locked(lock, lambda: bridge.handle_message(t, p))
+        # No lock around these: they run on the MQTT network thread, and the
+        # bridge takes the shared lock per backend read/write itself. Holding it
+        # across a whole announce/command (a full state sweep) starved the
+        # thread of keepalives whenever the receiver was slow or silent.
+        transport.on_connect = bridge.announce
+        transport.on_message = bridge.handle_message
 
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
@@ -451,11 +455,6 @@ def main(argv: list[str] | None = None) -> int:
             transport.stop()
         backend.close()
     return 0
-
-
-def _locked(lock, fn):
-    with lock:
-        fn()
 
 
 if __name__ == "__main__":
